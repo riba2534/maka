@@ -227,6 +227,7 @@ pub async fn read(
     let mut turn_ordinals = BTreeMap::new();
     let mut last_ordinal = None;
     let mut calls = BTreeMap::new();
+    let mut settled = BTreeMap::new();
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
     let mut readable = false;
@@ -418,11 +419,20 @@ pub async fn read(
                             }
                             "function_call_output" | "custom_tool_call_output" => {
                                 let call = content::string(item, "call_id")?;
-                                let name = calls.remove(call).ok_or_else(|| {
-                                    Error::Unsupported(format!(
-                                        "Codex tool result has no original call {call}"
-                                    ))
-                                })?;
+                                // Codex `notify()` appends further outputs under the
+                                // call_id of a result already delivered. Keep every one
+                                // of them while results that name no call stay rejected.
+                                let name = match calls.remove(call) {
+                                    Some(name) => {
+                                        settled.insert(call.to_owned(), name.clone());
+                                        name
+                                    }
+                                    None => settled.get(call).cloned().ok_or_else(|| {
+                                        Error::Unsupported(format!(
+                                            "Codex tool result has no original call {call}"
+                                        ))
+                                    })?,
+                                };
                                 parts.push((
                                     HistoricalRole::Tool,
                                     content::tool_result(

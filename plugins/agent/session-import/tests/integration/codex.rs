@@ -1062,3 +1062,80 @@ async fn codex_accepts_forked_from_id_ancestor_session_meta_and_rejects_unrelate
         Err(Error::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn codex_keeps_later_outputs_of_one_call_and_rejects_results_without_a_call() {
+    use maka_session_import::ExactPart;
+
+    // Codex `notify()` appends further outputs that reuse the call_id of a result
+    // already delivered for the same `exec` call.
+    let notified = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","id":"tool_1","call_id":"call_a","name":"exec","input":"notify('Found a match'); text('Done')"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"out_1","call_id":"call_a","output":[{"type":"input_text","text":"Done"}]}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"out_2","call_id":"call_a","name":"exec","output":"Found a match"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","id":"tool_2","call_id":"call_b","name":"shell","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"out_3","call_id":"call_b","output":"first"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"out_4","call_id":"call_b","output":"notified"}}),
+    ]);
+    let (_, sink) = read_exact(&notified, "source").await.unwrap();
+    let returns = sink
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            ExactPart::ToolReturn {
+                call_id,
+                name,
+                projection,
+                ..
+            } => Some((call_id.as_str(), name.as_str(), projection)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        returns
+            .iter()
+            .map(|(call_id, name, _)| (*call_id, *name))
+            .collect::<Vec<_>>(),
+        vec![
+            ("call_a", "exec"),
+            ("call_a", "exec"),
+            ("call_b", "shell"),
+            ("call_b", "shell")
+        ]
+    );
+    let texts = returns
+        .iter()
+        .flat_map(|(_, _, projection)| projection.iter())
+        .map(|part| match part {
+            maka_session_import::ExactContent::Text(text) => text.as_str(),
+            _ => panic!("unexpected tool result media"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["Done", "Found a match", "first", "notified"]);
+
+    // A result whose call_id was never announced still fails closed.
+    let orphan = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","id":"tool_1","call_id":"call_a","name":"exec","input":"text('Done')"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"out_1","call_id":"call_a","output":"Done"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","id":"out_2","call_id":"call_other","output":"orphan"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&orphan, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Two calls sharing one call_id before any result is delivered stay ambiguous.
+    let overlapping = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","id":"tool_1","call_id":"call_a","name":"exec","input":"text('one')"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","id":"tool_2","call_id":"call_a","name":"exec","input":"text('two')"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&overlapping, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+}
